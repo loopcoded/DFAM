@@ -1,0 +1,39 @@
+# Core
+aiohttp>=3.8.0
+redis>=4.5.0
+networkx>=3.5
+gymnasium>=0.29.1
+numpy>=1.23.0
+pandas>=2.0.0
+
+# MARL & ML
+stable-baselines3[extra]>=2.6.0   # includes gym + torch utils
+torch>=2.0.0
+tensorflow>=2.10.0
+
+# LLMs & Embeddings
+transformers>=4.40.0
+sentence-transformers>=2.7.0
+faiss-cpu>=1.8.0
+chromadb>=0.5.0
+
+# WebSockets & Gossip
+websockets>=10.4
+protobuf>=4.22.0
+
+# Consensus & Cryptography
+cryptography>=40.0.0
+
+# Data Aggregation (Market + News)
+ccxt>=2.7.0                  # Unified crypto exchange interface
+yfinance>=0.2.64             # Real-time ticker fallback
+newspaper3k>=0.2.8           # for news scraping (used by NewsSentimentAgent)
+
+# Utilities
+python-dotenv>=1.1.1
+loguru>=0.7.0
+pytest>=8.4.0
+typing_extensions>=4.4.0
+numba>=0.59.0
+httpx>=0.27.0
+requests>=2.31.0
