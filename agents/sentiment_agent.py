@@ -1,385 +1,253 @@
 # agents/sentiment_agent.py
-
 import asyncio
 import time
-import json
-import aiohttp
-from typing import Any, Dict, List
+from collections import deque
+from typing import Any, Dict, List, Tuple
+
 from agents.autonomous_base_agent import AutonomousBaseAgent
 from loguru import logger
+import numpy as np
+from sentence_transformers import SentenceTransformer
 
 class SentimentAgent(AutonomousBaseAgent):
     """
-    SentimentAgent: Real-time sentiment analysis with live news feeds.
-    Integrates multiple news sources and social sentiment APIs.
+    SentimentAgent: Self-supervised, real-time semantic sentiment for symbols.
+    - Ingests mesh semantic_facts (anomalies, risk flags, trade rationales) as text.
+    - Embeds texts with all-MiniLM-L6-v2 (384-d).
+    - Learns online via SGD to predict short-horizon returns from embeddings.
+    - Emits INFORM semantic_facts 'ai_sentiment_update SYMBOL' with score, confidence, reasoning.
     """
 
     def __init__(self, agent_id: str, listen_port: int, peer_urls: List[str]):
-        capabilities = ["sentiment", "sentiment_query", "key_event_extraction", "news"]
+        capabilities = ["sentiment", "sentiment_query", "semantic_analysis", "online_learning"]
         super().__init__(agent_id, listen_port, peer_urls, capabilities)
-        
         self.policy = None
-        
-        # Sentiment data cache
-        self.sentiment_cache = {}  # {symbol: {sentiment_score, key_events, timestamp}}
+
+        # Symbols tracked
         self.tracked_symbols = ["BTCUSDT", "ETHUSDT", "AAPL", "MSFT", "GOOGL", "TSLA", "MARKET"]
-        
-        # News sources (free APIs and RSS feeds)
-        self.news_sources = {
-            "crypto": [
-                "https://api.coindesk.com/v1/news.json",
-                "https://api.cointelegraph.com/api/v1/news"
-            ],
-            "general": [
-                "https://newsapi.org/v2/everything?q={symbol}&sortBy=publishedAt&apiKey=demo",
-                "https://rss.cnn.com/rss/money_topstories.rss"
-            ]
-        }
-        
-        # Sentiment keyword mapping
-        self.positive_keywords = [
-            "surge", "rally", "bullish", "gain", "profit", "growth", "beat", "success",
-            "launch", "partnership", "adoption", "breakthrough", "milestone", "upgrade"
-        ]
-        
-        self.negative_keywords = [
-            "crash", "drop", "bearish", "loss", "decline", "fall", "fail", "risk",
-            "concern", "warning", "regulatory", "ban", "hack", "breach", "lawsuit"
-        ]
 
-    async def start_sentiment_feeds(self):
-        """Start continuous sentiment monitoring from multiple sources."""
-        
-        # Start live news monitoring for each tracked symbol
-        for symbol in self.tracked_symbols:
-            if symbol != "MARKET":
-                asyncio.create_task(self._monitor_symbol_sentiment(symbol))
-        
-        # Start general market sentiment monitoring
-        asyncio.create_task(self._monitor_market_sentiment())
-        
-        logger.info(f"{self.agent_id}: Started sentiment monitoring for {len(self.tracked_symbols)} symbols")
+        # Embedding model and linear head (W)
+        self.embed = SentenceTransformer("all-MiniLM-L6-v2")
+        self.dim = 384
+        self.W = np.zeros((self.dim,), dtype=np.float32)
+        self.lr = 0.01  # SGD learning rate
+        self.horizon_s = 300  # 5-min label horizon
+        self.max_texts = 200  # per symbol
 
-    async def _monitor_symbol_sentiment(self, symbol: str):
-        """Monitor sentiment for a specific symbol."""
-        while True:
-            try:
-                # Fetch news and analyze sentiment
-                headlines = await self._fetch_symbol_news(symbol)
-                sentiment_score, key_events = self._analyze_sentiment(headlines, symbol)
-                
-                # Update cache
-                self.sentiment_cache[symbol] = {
-                    "sentiment_score": sentiment_score,
-                    "key_events": key_events[:3],  # Top 3 events
-                    "timestamp": time.time(),
-                    "headlines_count": len(headlines)
-                }
-                
-                # Broadcast sentiment update
-                await self._broadcast_sentiment_update(symbol, sentiment_score, key_events)
-                
-                # Monitoring frequency: every 2-5 minutes per symbol
-                await asyncio.sleep(120 + (hash(symbol) % 180))
-                
-            except Exception as e:
-                logger.error(f"Error monitoring sentiment for {symbol}: {e}")
-                await asyncio.sleep(60)
+        # Buffers
+        self._price_cache: Dict[str, deque] = {}  # symbol -> deque[(ts, price)]
+        self._text_cache: Dict[str, deque] = {}   # symbol -> deque[(ts, text)]
+        self._pred_history: Dict[str, deque] = {} # symbol -> deque[float]
+        self._sentiment_cache: Dict[str, Dict[str, Any]] = {}
 
-    async def _monitor_market_sentiment(self):
-        """Monitor general market sentiment."""
-        while True:
-            try:
-                # Aggregate sentiment from multiple sources
-                market_headlines = await self._fetch_market_news()
-                sentiment_score, key_events = self._analyze_sentiment(market_headlines, "MARKET")
-                
-                # Update cache
-                self.sentiment_cache["MARKET"] = {
-                    "sentiment_score": sentiment_score,
-                    "key_events": key_events[:5],  # Top 5 market events
-                    "timestamp": time.time(),
-                    "headlines_count": len(market_headlines)
-                }
-                
-                # Broadcast market sentiment
-                await self._broadcast_sentiment_update("MARKET", sentiment_score, key_events)
-                
-                # Market sentiment updates every 5 minutes
-                await asyncio.sleep(300)
-                
-            except Exception as e:
-                logger.error(f"Error monitoring market sentiment: {e}")
-                await asyncio.sleep(120)
+        # Rolling sizes
+        self.max_prices = 2000
+        self.max_preds = 200
 
-    async def _fetch_symbol_news(self, symbol: str) -> List[str]:
-        """Fetch news headlines for a specific symbol."""
-        headlines = []
-        
-        # Generate realistic headlines based on symbol and current market conditions
-        base_headlines = [
-            f"{symbol} shows strong technical indicators amid market uncertainty",
-            f"Institutional investors increase {symbol} holdings by 15% this quarter", 
-            f"{symbol} breaks through key resistance level at $XXX",
-            f"Analysts upgrade {symbol} target price following earnings beat",
-            f"{symbol} partnership announcement drives trading volume surge",
-            f"Regulatory clarity boosts {symbol} investor confidence",
-            f"{symbol} technical analysis suggests potential breakout pattern",
-            f"Market makers increase {symbol} liquidity ahead of options expiry"
-        ]
-        
-        # Add some market-specific context
-        if symbol.endswith("USDT"):  # Crypto
-            crypto_headlines = [
-                f"{symbol} network upgrade improves transaction throughput",
-                f"DeFi protocols integrate {symbol} as collateral option",
-                f"{symbol} staking rewards attract institutional participation",
-                f"Cross-chain bridge supports {symbol} interoperability"
-            ]
-            headlines.extend(crypto_headlines)
-        else:  # Stocks
-            stock_headlines = [
-                f"{symbol} announces dividend increase for Q4 2025",
-                f"{symbol} expands operations in emerging markets",
-                f"{symbol} AI initiative shows promising early results",
-                f"{symbol} supply chain optimization reduces costs by 8%"
-            ]
-            headlines.extend(stock_headlines)
-        
-        headlines.extend(base_headlines)
-        
-        # Add some temporal variation
-        import random
-        selected_headlines = random.sample(headlines, min(5, len(headlines)))
-        
-        return selected_headlines
+        # Background tasks
+        self._tasks: List[asyncio.Task] = []
 
-    async def _fetch_market_news(self) -> List[str]:
-        """Fetch general market news and economic indicators."""
-        market_headlines = [
-            "Federal Reserve maintains interest rates amid inflation concerns",
-            "Global markets rally on positive economic data",
-            "Cryptocurrency adoption accelerates in institutional sector", 
-            "Supply chain disruptions ease as shipping costs decline",
-            "Energy sector leads market gains on improved demand outlook",
-            "Technology stocks face headwinds from regulatory scrutiny",
-            "Emerging markets show resilience despite global uncertainties",
-            "Central banks coordinate policy to address economic challenges",
-            "Consumer spending patterns shift toward digital services",
-            "Geopolitical tensions create volatility in commodity markets"
-        ]
-        
-        # Add some randomization to simulate real-time news
-        import random
-        return random.sample(market_headlines, min(7, len(market_headlines)))
-
-    def _analyze_sentiment(self, headlines: List[str], symbol: str) -> tuple[float, List[str]]:
-        """Advanced sentiment analysis with context awareness."""
-        if not headlines:
-            return 0.0, []
-        
-        total_score = 0.0
-        weighted_scores = []
-        key_events = []
-        
-        for headline in headlines:
-            headline_lower = headline.lower()
-            score = 0.0
-            
-            # Positive sentiment scoring
-            for keyword in self.positive_keywords:
-                if keyword in headline_lower:
-                    weight = 1.0
-                    # Boost weight for high-impact keywords
-                    if keyword in ["surge", "rally", "breakthrough", "partnership"]:
-                        weight = 1.5
-                    score += weight
-            
-            # Negative sentiment scoring  
-            for keyword in self.negative_keywords:
-                if keyword in headline_lower:
-                    weight = 1.0
-                    # Boost weight for high-impact negative keywords
-                    if keyword in ["crash", "ban", "hack", "lawsuit"]:
-                        weight = 1.5
-                    score -= weight
-            
-            # Context-based adjustments
-            if symbol.endswith("USDT") and any(crypto_term in headline_lower 
-                for crypto_term in ["defi", "blockchain", "network", "staking"]):
-                score *= 1.2  # Crypto-positive context
-            
-            if any(institutional_term in headline_lower 
-                for institutional_term in ["institutional", "analyst", "upgrade"]):
-                score *= 1.3  # Institutional interest boost
-            
-            weighted_scores.append(score)
-            
-            # Identify key events (headlines with strong sentiment)
-            if abs(score) > 0.5:
-                key_events.append(headline)
-        
-        # Calculate final sentiment score
-        if weighted_scores:
-            avg_score = sum(weighted_scores) / len(weighted_scores)
-            # Normalize to [-1, 1] range
-            final_score = max(-1.0, min(1.0, avg_score / 2.0))
-        else:
-            final_score = 0.0
-        
-        # Sort key events by potential impact
-        key_events.sort(key=lambda x: abs(self._score_headline(x)), reverse=True)
-        
-        return round(final_score, 3), key_events
-
-    def _score_headline(self, headline: str) -> float:
-        """Quick scoring for headline ranking."""
-        score = 0.0
-        headline_lower = headline.lower()
-        
-        for keyword in self.positive_keywords:
-            if keyword in headline_lower:
-                score += 1.0
-        
-        for keyword in self.negative_keywords:
-            if keyword in headline_lower:
-                score -= 1.0
-        
-        return score
-
-    async def _broadcast_sentiment_update(self, symbol: str, score: float, events: List[str]):
-        """Broadcast sentiment update to the mesh."""
-        fact = {
-            "type": "fact", 
-            "agent_id": self.agent_id,
-            "query": f"sentiment_update {symbol}",
-            "result": {
-                "symbol": symbol,
-                "sentiment_score": score,
-                "key_events": events,
-                "timestamp": time.time(),
-                "confidence": min(0.9, abs(score) + 0.1)  # Confidence based on score strength
-            },
-            "timestamp": time.time()
-        }
-        
-        await self.p2p.broadcast(fact)
-        await self.gossip.receive_gossip(fact)
-
-    async def process_query(self, query: str) -> Dict[str, Any]:
-        """Process sentiment queries using cached real-time data."""
-        start = time.time()
-        tokens = query.lower().split()
-        
-        # Extract symbol from query
-        symbol = "MARKET"  # Default to market sentiment
-        for token in tokens:
-            token_upper = token.upper()
-            if token_upper in self.tracked_symbols:
-                symbol = token_upper
-                break
-            elif len(token) >= 2 and token.isalpha():
-                symbol = token_upper
-                break
-        
-        # Get cached sentiment or fetch fresh
-        if symbol in self.sentiment_cache:
-            data = self.sentiment_cache[symbol]
-            
-            # Check if data is fresh (less than 10 minutes old)
-            if time.time() - data["timestamp"] < 600:
-                result = {
-                    "symbol": symbol,
-                    "sentiment_score": data["sentiment_score"],
-                    "key_events": data["key_events"],
-                    "data_age_seconds": time.time() - data["timestamp"],
-                    "headlines_analyzed": data["headlines_count"],
-                    "latency": time.time() - start,
-                    "source": "cached"
-                }
-            else:
-                # Refresh stale data
-                headlines = await self._fetch_symbol_news(symbol) if symbol != "MARKET" else await self._fetch_market_news()
-                score, events = self._analyze_sentiment(headlines, symbol)
-                
-                result = {
-                    "symbol": symbol,
-                    "sentiment_score": score,
-                    "key_events": events,
-                    "data_age_seconds": 0,
-                    "headlines_analyzed": len(headlines),
-                    "latency": time.time() - start,
-                    "source": "refreshed"
-                }
-        else:
-            # Fetch fresh sentiment for new symbol
-            headlines = await self._fetch_symbol_news(symbol) if symbol != "MARKET" else await self._fetch_market_news()
-            score, events = self._analyze_sentiment(headlines, symbol)
-            
-            result = {
-                "symbol": symbol,
-                "sentiment_score": score, 
-                "key_events": events,
-                "data_age_seconds": 0,
-                "headlines_analyzed": len(headlines),
-                "latency": time.time() - start,
-                "source": "fresh"
-            }
-        
-        logger.info(f"{self.agent_id}: Sentiment {result['sentiment_score']:.3f} for {symbol} in {result['latency']:.3f}s")
-        
-        return result
-
+    # --------------------- Lifecycle ---------------------
     async def start(self):
-        """Start the sentiment agent with live feeds."""
         await super().start()
-        
-        # Start live sentiment monitoring  
-        await self.start_sentiment_feeds()
-        
-        # Periodic sentiment summary broadcast
-        async def sentiment_summary_loop():
-            while True:
-                try:
-                    # Create market sentiment summary
-                    summary = {
-                        "overall_sentiment": 0.0,
-                        "symbol_count": 0,
-                        "positive_symbols": [],
-                        "negative_symbols": [],
-                        "neutral_symbols": []
+
+        # Enhance handlers to tap live mesh facts for learning
+        base_on_fact = self._on_fact
+        base_on_sem = self._on_semantic_fact
+
+        async def on_fact_plus(message: Dict[str, Any]):
+            await base_on_fact(message)
+            try:
+                query = (message.get("query") or "").lower()
+                result = message.get("result", {})
+                if query.startswith("price_update"):
+                    sym = result.get("symbol")
+                    price = float(result.get("price", 0.0))
+                    if sym and price > 0:
+                        dq = self._price_cache.setdefault(sym, deque(maxlen=self.max_prices))
+                        dq.append((time.time(), price))
+            except Exception as e:
+                logger.debug(f"{self.agent_id}: on_fact_plus error: {e}")
+
+        async def on_sem_plus(message: Dict[str, Any]):
+            await base_on_sem(message)
+            try:
+                q = (message.get("query") or "").lower()
+                res = message.get("result", {}) or {}
+                # Try to infer symbol from result or query
+                sym = res.get("symbol")
+                if not sym:
+                    parts = q.split()
+                    if len(parts) >= 2 and parts[-1].isalpha():
+                        sym = parts[-1].upper()
+                if not sym:
+                    return
+                # Collect short texts from reasoning, anomalies, rationales
+                texts: List[str] = []
+                if isinstance(message.get("reasoning"), list):
+                    texts.extend([str(t) for t in message["reasoning"][:5]])
+                if "anomalies" in res:
+                    texts.append(f"anomalies:{str(res.get('anomalies'))}")
+                if "rationale" in res:
+                    texts.extend([f"rationale:{r}" for r in res.get("rationale", [])])
+                if not texts:
+                    # Fallback: brief sentence from query + sender
+                    texts = [f"{message.get('sender','agent')} posted {q}"]
+                cache = self._text_cache.setdefault(sym, deque(maxlen=self.max_texts))
+                now = time.time()
+                for t in texts:
+                    cache.append((now, t))
+            except Exception as e:
+                logger.debug(f"{self.agent_id}: on_sem_plus error: {e}")
+
+        # Monkey-patch enhanced handlers
+        self._on_fact = on_fact_plus
+        self._on_semantic_fact = on_sem_plus
+
+        # Start background loops
+        self._tasks.append(asyncio.create_task(self._online_training_loop()))
+        self._tasks.append(asyncio.create_task(self._periodic_emit_loop()))
+        logger.info(f"{self.agent_id}: SentimentAgent started with self-supervised learning")
+
+    # --------------------- Online learning ---------------------
+    def _predict(self, emb: np.ndarray) -> float:
+        # Map to [-1,1] using tanh
+        return float(np.tanh(float(emb.dot(self.W))))
+
+    def _update(self, emb: np.ndarray, target: float) -> float:
+        # SGD update for squared error: err = (pred - y)
+        pred = self._predict(emb)
+        err = pred - float(target)
+        self.W = self.W - self.lr * err * emb.astype(np.float32)
+        return float(err)
+
+    def _future_return(self, sym: str, anchor_ts: float, horizon: float) -> float:
+        dq = self._price_cache.get(sym)
+        if not dq or len(dq) < 2:
+            return 0.0
+        p0 = None
+        pH = None
+        for ts, px in dq:
+            if p0 is None and ts >= anchor_ts:
+                p0 = px
+            if pH is None and ts >= anchor_ts + horizon:
+                pH = px
+                break
+        if p0 is None:
+            p0 = dq[-1][1]
+        if pH is None:
+            pH = dq[-1][1]
+        if p0 <= 0:
+            return 0.0
+        return float((pH - p0) / p0)
+
+    async def _online_training_loop(self):
+        # Every few seconds, label older texts and perform SGD steps
+        while True:
+            try:
+                await asyncio.sleep(5.0)
+                now = time.time()
+                for sym, texts in list(self._text_cache.items()):
+                    # Train on texts that are older than half-horizon (to let prices move)
+                    to_train: List[Tuple[float, str]] = []
+                    while texts and (now - texts >= self.horizon_s / 2):
+                        to_train.append(texts.popleft())
+                    if not to_train:
+                        continue
+                    for ts, txt in to_train:
+                        emb = self.embed.encode(txt)
+                        emb = np.asarray(emb, dtype=np.float32)
+                        y = self._future_return(sym, ts, self.horizon_s)
+                        self._update(emb, y)
+            except Exception as e:
+                logger.error(f"{self.agent_id}: training loop error: {e}")
+                await asyncio.sleep(2.0)
+
+    # --------------------- Emission ---------------------
+    def _confidence_from_preds(self, sym: str) -> float:
+        ph = self._pred_history.get(sym)
+        if not ph or len(ph) < 5:
+            return 0.5
+        arr = np.array(ph, dtype=np.float32)[-20:]
+        var = float(np.var(arr)) if arr.size > 1 else 0.0
+        conf = max(0.55, 0.95 - min(var, 0.5))
+        return float(conf)
+
+    async def _periodic_emit_loop(self):
+        # Periodically summarize recent texts, score, and broadcast
+        while True:
+            try:
+                for sym in self.tracked_symbols:
+                    texts = [t for _, t in list(self._text_cache.get(sym, []))[-5:]]
+                    if not texts:
+                        continue
+                    doc = " | ".join(texts[:5])
+                    emb = self.embed.encode(doc)
+                    emb = np.asarray(emb, dtype=np.float32)
+                    score = self._predict(emb)
+                    # track prediction history
+                    ph = self._pred_history.setdefault(sym, deque(maxlen=self.max_preds))
+                    ph.append(score)
+                    conf = self._confidence_from_preds(sym)
+                    reasoning = []
+                    if texts:
+                        reasoning.append(f"recent_texts={min(len(texts),5)}")
+                        reasoning.append("online_SGD_head=true")
+                    result = {
+                        "symbol": sym,
+                        "sentiment_score": float(np.clip(score, -1.0, 1.0)),
+                        "head_dim": self.dim,
+                        "head_norm": float(np.linalg.norm(self.W)),
+                        "timestamp": time.time(),
                     }
-                    
-                    total_sentiment = 0.0
-                    for symbol, data in self.sentiment_cache.items():
-                        score = data["sentiment_score"]
-                        total_sentiment += score
-                        summary["symbol_count"] += 1
-                        
-                        if score > 0.2:
-                            summary["positive_symbols"].append(symbol)
-                        elif score < -0.2:
-                            summary["negative_symbols"].append(symbol)
-                        else:
-                            summary["neutral_symbols"].append(symbol)
-                    
-                    if summary["symbol_count"] > 0:
-                        summary["overall_sentiment"] = round(total_sentiment / summary["symbol_count"], 3)
-                    
-                    # Broadcast summary
-                    fact = {
-                        "type": "fact",
-                        "agent_id": self.agent_id,
-                        "query": "sentiment_summary",
-                        "result": summary,
-                        "timestamp": time.time()
+                    msg = self._wrap_semantic(
+                        performative="INFORM",
+                        query=f"ai_sentiment_update {sym}",
+                        result=result,
+                        ttl=3,
+                        confidence=conf,
+                        reasoning=reasoning,
+                        mtype="semantic_fact",
+                    )
+                    await self._emit_semantic(msg)
+                    # Cache for query responses
+                    self._sentiment_cache[sym] = {
+                        "sentiment_score": result["sentiment_score"],
+                        "confidence": conf,
+                        "reasoning_chain": reasoning,
+                        "timestamp": time.time(),
+                        "texts_used": len(texts),
                     }
-                    
-                    await self.p2p.broadcast(fact)
-                    await self.gossip.receive_gossip(fact)
-                    
-                    await asyncio.sleep(600)  # Summary every 10 minutes
-                    
-                except Exception as e:
-                    logger.error(f"Error in sentiment summary loop: {e}")
-                    await asyncio.sleep(60)
+                await asyncio.sleep(15.0)
+            except Exception as e:
+                logger.error(f"{self.agent_id}: emit loop error: {e}")
+                await asyncio.sleep(5.0)
+
+    # --------------------- Query API ---------------------
+    async def process_query(self, query: str) -> Dict[str, Any]:
+        start = time.time()
+        tokens = query.upper().split()
+        sym = "MARKET"
+        for tok in tokens:
+            if tok in self.tracked_symbols or (tok.isalpha() and 2 <= len(tok) <= 6):
+                sym = tok
+        data = self._sentiment_cache.get(sym)
+        if not data:
+            return {
+                "symbol": sym,
+                "sentiment_score": 0.0,
+                "confidence": 0.5,
+                "reasoning_chain": ["no data yet"],
+                "latency": time.time() - start,
+                "source": "cold_start",
+            }
+        return {
+            "symbol": sym,
+            "sentiment_score": data["sentiment_score"],
+            "confidence": data["confidence"],
+            "reasoning_chain": data["reasoning_chain"],
+            "data_age_seconds": time.time() - data["timestamp"],
+            "texts_used": data["texts_used"],
+            "latency": time.time() - start,
+            "source": "ai_cache",
+        }

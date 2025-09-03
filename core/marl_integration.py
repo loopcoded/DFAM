@@ -15,7 +15,8 @@ import queue
 from dataclasses import dataclass
 from collections import deque
 from typing import Deque, Optional, Tuple
-
+from typing import Optional
+from stable_baselines3 import DQN, A2C
 import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
@@ -58,10 +59,11 @@ class LiveTradingEnv(gym.Env):
         self.high_water: float = 1.0
         self.steps: int = 0
 
-        # Observation: [r1, r5, r10, vol_w, rsi, ema_ratio, position]
-        low = np.array([-1.0, -1.0, -1.0, 0.0, 0.0, 0.0, -1.0], dtype=np.float32)
-        high = np.array([ 1.0,  1.0,  1.0, 5.0, 100.0, 5.0,  1.0], dtype=np.float32)
+        # Observation: [r1, r5, r10, vol_w, rsi, ema_ratio, position, sentiment_proxy]
+        low = np.array([-1.0, -1.0, -1.0, 0.0, 0.0, 0.0, -1.0, -1.0], dtype=np.float32)
+        high = np.array([ 1.0,  1.0,  1.0, 5.0, 100.0, 5.0,  1.0,  1.0], dtype=np.float32)
         self.observation_space = spaces.Box(low=low, high=high, dtype=np.float32)
+
         self.action_space = spaces.Discrete(3)  # 0 hold, 1 long, 2 short
 
     # ---- external API ----
@@ -147,7 +149,7 @@ class LiveTradingEnv(gym.Env):
         # EMA ratio
         ema = self._ema(p[-self.cfg.window:], span=max(5, self.cfg.window // 2))
         ema_ratio = float(p[-1] / ema) if ema > 0 else 1.0
-        obs = np.array([r1, r5, r10, vol, rsi, ema_ratio, float(self.position)], dtype=np.float32)
+        obs = np.array([r1, r5, r10, vol, rsi, ema_ratio, float(self.position), 0.0], dtype=np.float32)
         # clamp to obs space
         return np.clip(obs, self.observation_space.low, self.observation_space.high)
 
@@ -180,21 +182,49 @@ class LiveTradingEnv(gym.Env):
 # Policy wrapper
 # -----------------------------
 class AgentPolicy:
-    """Wraps PPO with a live env. Exposes a streaming API for inference & training.
-    Usage:
-        pol = AgentPolicy()
-        pol.feed_market_tick(price, ts)
-        action = pol.predict_from_latest_state()  # non-blocking, returns None until window ready
-        # For training: run pol.learn(...) while ticks are being fed.
     """
-    def __init__(self, learning_rate: float = 3e-4, cfg: EnvConfig | None = None):
-        class SmallPolicy(ActorCriticPolicy):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs,
-                                 net_arch=[dict(pi=[128, 128], vf=[128, 128])],
-                                 activation_fn=nn.Tanh)
+    Lightweight streaming policy wrapper with pluggable algorithm.
+    Defaults to DQN (off-policy, good for 3 discrete actions).
+    Also supports A2C for a lightweight on-policy alternative.
+    API remains identical to the PPO-based wrapper:
+      - feed_market_tick(price, ts)
+      - predict_from_latest_state() -> Optional[int]
+      - learn(total_timesteps)
+    """
+
+    def __init__(self, algo: str = "DQN", learning_rate: float = 3e-4, cfg: EnvConfig | None = None):
         self.env = LiveTradingEnv(cfg)
-        self.model = PPO(SmallPolicy, self.env, learning_rate=learning_rate, verbose=0)
+        self.algo = algo.upper().strip()
+
+        # Small MLP to shrink compute footprint
+        policy_kwargs = dict(net_arch=[64, 64])
+
+        if self.algo == "A2C":
+            # Lightweight on-policy
+            self.model = A2C(
+                "MlpPolicy",
+                self.env,
+                learning_rate=learning_rate,
+                n_steps=32,
+                gamma=0.99,
+                policy_kwargs=policy_kwargs,
+                verbose=0,
+            )
+        else:
+            # Default: DQN (off-policy + replay buffer)
+            self.model = DQN(
+                "MlpPolicy",
+                self.env,
+                learning_rate=learning_rate,
+                buffer_size=20_000,
+                learning_starts=100,
+                batch_size=64,
+                gamma=0.99,
+                target_update_interval=500,
+                train_freq=(1, "step"),
+                policy_kwargs=policy_kwargs,
+                verbose=0,
+            )
 
     # --- streaming hooks ---
     def feed_market_tick(self, price: float, ts: Optional[float] = None):
@@ -209,6 +239,8 @@ class AgentPolicy:
 
     # --- training ---
     def learn(self, total_timesteps: int = 5_000):
-        """Synchronous training; `step()` will block until ticks arrive. Ensure
-        you keep feeding ticks during learning (e.g., via MarketDataAgent)."""
+        """
+        Synchronous training; step() blocks until ticks arrive.
+        Keep feeding ticks during learning (MarketDataAgent streaming).
+        """
         self.model.learn(total_timesteps=total_timesteps)
