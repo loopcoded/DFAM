@@ -1,4 +1,5 @@
-# examples/run_live_demo.py
+# examples/run_live_demo.py (FIXED VERSION)
+import os,glob
 import time
 import asyncio
 from agents.market_data_agent import MarketDataAgent
@@ -6,36 +7,149 @@ from agents.trading_agent import TradingAgent
 from agents.risk_agent import RiskAgent
 from agents.sentiment_agent import SentimentAgent
 from loguru import logger
-# Remove default logger config
+
+# Logger configuration
 logger.remove()
-# Add file logger with detailed debug level
 logger.add("dfam.log", rotation="10 MB", retention="7 days", level="DEBUG", encoding="utf-8")
-# Add simple console logger at INFO level with only essential info
 logger.add(lambda msg: print(msg, end=''), level="INFO", format="{message}")
 
-# Configuration: ports and peer URLs for each agent node
+# Agent configuration: ports
 AGENT_CONFIG = {
-    "MarketDataAgent": {"port": 8001},
-    "TradingAgent": {"port": 8002}, 
-    "RiskAgent": {"port": 8003},
-    "SentimentAgent": {"port": 8004},
+    "MarketDataAgent": 8001,
+    "TradingAgent": 8002,
+    "RiskAgent": 8003,
+    "SentimentAgent": 8004,
 }
 
-# Build peer URLs list
-peer_urls = [f"ws://localhost:{cfg['port']}" for cfg in AGENT_CONFIG.values()]
+# Build peer URLs
+peer_urls = [f"ws://localhost:{port}" for port in AGENT_CONFIG.values()]
+
+# Dataset sources
+dataset_sources = {
+    "crypto": "data",  # BTCUSDT, ETHUSDT, BNBUSDT
+    "stocks": "data/qlib_us",  # calendars/, instruments/, features/
+    "sentiment": "data/sentiments/unified"
+}
+
+async def wait_for_agents_ready(agents, timeout=60):
+    """Wait for all agents to complete initialization with timeout."""
+    logger.info("⏳ Waiting for agents to complete data loading...")
+    
+    start_time = time.time()
+    check_interval = 2
+    
+    while time.time() - start_time < timeout:
+        ready_count = 0
+        status_msgs = []
+        
+        for agent_name, agent in agents.items():
+            if hasattr(agent, 'is_ready') and agent.is_ready():
+                ready_count += 1
+                if hasattr(agent, 'total_files_processed'):
+                    status_msgs.append(f"{agent_name}: ✅ Ready ({agent.total_files_processed} files)")
+                elif hasattr(agent, 'total_sentiment_records'):
+                    status_msgs.append(f"{agent_name}: ✅ Ready ({agent.total_sentiment_records} records)")
+                else:
+                    status_msgs.append(f"{agent_name}: ✅ Ready")
+            else:
+                if hasattr(agent, 'is_loading_complete'):
+                    if agent.is_loading_complete:
+                        status_msgs.append(f"{agent_name}: ⚠️ Complete but not ready")
+                    else:
+                        if hasattr(agent, 'total_files_processed'):
+                            status_msgs.append(f"{agent_name}: 🔄 Loading... ({agent.total_files_processed} files)")
+                        else:
+                            status_msgs.append(f"{agent_name}: 🔄 Loading...")
+                else:
+                    status_msgs.append(f"{agent_name}: ❓ Unknown status")
+        
+        # Log status every few checks
+        if int(time.time() - start_time) % (check_interval * 2) == 0:
+            logger.info(f"Agent readiness check ({ready_count}/{len(agents)} ready):")
+            for msg in status_msgs:
+                logger.info(f"   {msg}")
+        
+        if ready_count == len(agents):
+            logger.info(f"🎉 All {len(agents)} agents ready after {time.time() - start_time:.1f} seconds!")
+            return True
+            
+        await asyncio.sleep(check_interval)
+    
+    logger.warning(f"⚠️ Timeout waiting for agents ({ready_count}/{len(agents)} ready after {timeout}s)")
+    for msg in status_msgs:
+        logger.info(f"   Final status: {msg}")
+    
+    return False
 
 async def start_live_agents():
-    """Start all agents with enhanced live data capabilities."""
+    """Start all agents with live data capabilities."""
     
-    # Instantiate agents with live data capabilities
-    market_agent = MarketDataAgent("MarketDataAgent", 8001, [u for u in peer_urls if "8001" not in u])
-    trading_agent = TradingAgent("TradingAgent", 8002, [u for u in peer_urls if "8002" not in u])
-    risk_agent = RiskAgent("RiskAgent", 8003, [u for u in peer_urls if "8003" not in u])
-    sentiment_agent = SentimentAgent("SentimentAgent", 8004, [u for u in peer_urls if "8004" not in u])
+    # Validate dataset directories first
+    logger.info("🔍 Validating dataset directories...")
+    
+    validation_results = {}
+    for ds_name, ds_path in dataset_sources.items():
+        exists = os.path.exists(ds_path)
+        validation_results[ds_name] = exists
+        status = "✅" if exists else "❌"
+        logger.info(f"   {status} {ds_name}: {ds_path}")
+        
+        if exists and ds_name == "crypto":
+            # Check for symbol directories
+            symbols = ["BTCUSDT", "ETHUSDT", "BNBUSDT"]
+            for sym in symbols:
+                sym_path = os.path.join(ds_path, sym)
+                sym_exists = os.path.exists(sym_path)
+                status = "✅" if sym_exists else "❌"
+                logger.info(f"     {status} {sym}: {sym_path}")
+        
+        elif exists and ds_name == "stocks":
+            # Check for features directory
+            features_path = os.path.join(ds_path, "features")
+            feat_exists = os.path.exists(features_path)
+            status = "✅" if feat_exists else "❌"
+            logger.info(f"     {status} features: {features_path}")
+        
+        elif exists and ds_name == "sentiment":
+            # Check for CSV files
+            csv_files = glob.glob(os.path.join(ds_path, "*.csv"))
+            logger.info(f"     📊 Found {len(csv_files)} CSV files")
+
+    # Instantiate agents
+    logger.info("\n🤖 Instantiating agents...")
+    
+    market_agent = MarketDataAgent(
+        "MarketDataAgent", AGENT_CONFIG["MarketDataAgent"],
+        [u for u in peer_urls if "8001" not in u],
+        dataset_sources=dataset_sources
+    )
+
+    trading_agent = TradingAgent(
+        "TradingAgent", AGENT_CONFIG["TradingAgent"],
+        [u for u in peer_urls if "8002" not in u]
+    )
+
+    risk_agent = RiskAgent(
+        "RiskAgent", AGENT_CONFIG["RiskAgent"],
+        [u for u in peer_urls if "8003" not in u]
+    )
+
+    sentiment_agent = SentimentAgent(
+        "SentimentAgent", AGENT_CONFIG["SentimentAgent"],
+        [u for u in peer_urls if "8004" not in u],
+        dataset_sources={"local": dataset_sources["sentiment"]}
+    )
+
+    agents = {
+        "MarketDataAgent": market_agent,
+        "TradingAgent": trading_agent,
+        "RiskAgent": risk_agent,
+        "SentimentAgent": sentiment_agent
+    }
 
     logger.info("🚀 Starting DFAM with Live Data Integration...")
-    
-    # Start all P2P servers and live data feeds concurrently
+
+    # Start all agents concurrently
     await asyncio.gather(
         market_agent.start(),
         trading_agent.start(),
@@ -43,163 +157,117 @@ async def start_live_agents():
         sentiment_agent.start()
     )
 
-    # Schedule periodic queries to avoid idle downtime
+    # Wait for agents to complete initialization
+    agents_ready = await wait_for_agents_ready(agents, timeout=120)  # Increased timeout
+    
+    if not agents_ready:
+        logger.warning("⚠️ Proceeding with demo despite some agents not being fully ready...")
+
+    # Start periodic tasks
+    logger.info("📡 Starting periodic query tasks...")
+    
     asyncio.create_task(periodic_query_broadcast(
         market_agent,
-        ["price_query BTCUSDT", "trade BTCUSDT", "sentiment BTCUSDT", "risk_query"],
+        ["price_query BTCUSDT", "trade BTCUSDT", "risk_query"],
         interval_s=20
     ))
 
-    # Wait for agents to initialize and start data feeds
-    logger.info("⏳ Allowing agents to initialize live feeds...")
-    await asyncio.sleep(10)
-    
-    # Demonstrate live system with real queries
+    asyncio.create_task(periodic_query_broadcast(
+        sentiment_agent,
+        ["sentiment BTCUSDT", "sentiment MARKET", "sentiment AAPL"],
+        interval_s=25
+    ))
+
+    # Demonstration
     await demonstrate_live_system(market_agent, trading_agent, risk_agent, sentiment_agent)
 
 async def demonstrate_live_system(market_agent, trading_agent, risk_agent, sentiment_agent):
-    """Demonstrate the live DFAM system with real-time data flows."""
-    
     logger.info("\n🔥 === LIVE DFAM DEMONSTRATION ===\n")
-    
+
     # Phase 1: Market Data Verification
-    logger.info("📈 Phase 1: Verifying Live Market Data Feeds")
-    await asyncio.sleep(2)
-    
+    logger.info("📊 Phase 1: Market Data Verification")
     symbols_to_test = ["BTCUSDT", "ETHUSDT", "AAPL", "TSLA"]
     for symbol in symbols_to_test:
-        query = f"price_query {symbol}"
-        logger.info(f"🔍 Querying live price for {symbol}")
-        await market_agent.broadcast_query(query)
+        try:
+            result = await market_agent.process_query(f"price_query {symbol}")
+            logger.info(f"🔍 Price query result for {symbol}: {result}")
+        except Exception as e:
+            logger.error(f"❌ Price query failed for {symbol}: {e}")
         await asyncio.sleep(1)
-    
-    await asyncio.sleep(5)
-    
-    # Phase 2: Sentiment Analysis
-    logger.info("\n💭 Phase 2: Live Sentiment Analysis")
-    sentiment_queries = ["sentiment BTCUSDT", "sentiment MARKET", "sentiment AAPL"]
-    
-    for query in sentiment_queries:
-        logger.info(f"🔍 Broadcasting: '{query}'")
-        await market_agent.broadcast_query(query)
-        await asyncio.sleep(2)
-    
-    await asyncio.sleep(5)
-    
-    # Phase 3: Live Trading Decisions
-    logger.info("\n💰 Phase 3: Live Trading with MARL Integration")
-    trading_queries = ["trade BTCUSDT", "trade AAPL", "trade ETHUSDT"]
-    
-    for query in trading_queries:
-        logger.info(f"🔍 Broadcasting: '{query}'")
-        await market_agent.broadcast_query(query)
-        await asyncio.sleep(8)  # Allow time for MARL processing
-    
-    await asyncio.sleep(5)
-    
-    # Phase 4: Risk Assessment
-    logger.info("\n⚠️ Phase 4: Live Risk Monitoring")
-    await market_agent.broadcast_query("risk_query")
-    await asyncio.sleep(3)
-    
-    # Phase 5: System Status Check
-    logger.info("\n📊 Phase 5: System Status and Health Check")
-    await market_agent.broadcast_query("status_check")
-    await asyncio.sleep(3)
-    
-    # Phase 6: Continuous Operation Demonstration
-    logger.info("\n🔄 Phase 6: Continuous Live Operation (60 seconds)")
-    logger.info("📝 Watch real-time data flow and agent interactions...")
-    
-    # Let the system run for 1 minute to show continuous operation
-    for i in range(12):  # 12 * 5 seconds = 60 seconds
-        await asyncio.sleep(5)
-        if i % 4 == 0:  # Every 20 seconds, trigger a trading query
-            symbol = ["BTCUSDT", "AAPL", "ETHUSDT"][i % 3]
-            await market_agent.broadcast_query(f"trade {symbol}")
-            logger.info(f"⚡ Auto-triggered trade query for {symbol}")
-    
-    logger.info("\n✅ === LIVE DFAM DEMONSTRATION COMPLETE ===")
-    logger.info("🔥 System continues running with live data feeds...")
-    logger.info("📈 Market data: Real-time WebSocket + simulated feeds")
-    logger.info("🤖 Trading: MARL-based decisions with live price feeds")  
-    logger.info("⚠️ Risk: Continuous portfolio monitoring")
-    logger.info("💭 Sentiment: Live news analysis and scoring")
-    logger.info("\n🚀 Press Ctrl+C to stop the system")
-    
-    # Keep the system running indefinitely
-    try:
-        while True:
-            await asyncio.sleep(30)
-            # Periodic system health check
-            current_time = time.strftime("%H:%M:%S")
-            logger.info(f"🔄 {current_time} - DFAM Live System Operational")
-    except KeyboardInterrupt:
-        logger.info("\n🛑 Shutting down DFAM Live System...")
-        return
 
-async def quick_demo():
-    """Quick 2-minute demo of core functionality."""
-    
-    logger.info("⚡ Starting DFAM Quick Demo (2 minutes)...")
-    
-    # Use simpler configuration for quick demo
-    market_agent = MarketDataAgent("MarketDataAgent", 8001, ["ws://localhost:8002"])
-    trading_agent = TradingAgent("TradingAgent", 8002, ["ws://localhost:8001"])
-    
-    await asyncio.gather(
-        market_agent.start(),
-        trading_agent.start()
-    )
-    
-    await asyncio.sleep(5)
-    
-    # Quick test sequence
-    test_queries = [
-        "price_query BTCUSDT",
-        "trade BTCUSDT", 
-        "sentiment BTCUSDT"
-    ]
-    
-    for query in test_queries:
-        logger.info(f"🔍 Testing: {query}")
-        await market_agent.broadcast_query(query)
+    await asyncio.sleep(3)
+
+    # Phase 2: Sentiment Analysis  
+    logger.info("💭 Phase 2: Sentiment Analysis")
+    sentiment_queries = ["sentiment BTCUSDT", "sentiment MARKET", "sentiment AAPL"]
+    for query in sentiment_queries:
+        try:
+            result = await sentiment_agent.process_query(query)
+            logger.info(f"🔍 Sentiment result: {query} -> {result}")
+        except Exception as e:
+            logger.error(f"❌ Sentiment query failed for {query}: {e}")
+        await asyncio.sleep(2)
+
+    await asyncio.sleep(3)
+
+    # Phase 3: Live Trading
+    logger.info("💰 Phase 3: Trading Simulation")
+    trading_queries = ["trade BTCUSDT", "trade AAPL", "trade ETHUSDT"]
+    for query in trading_queries:
+        try:
+            result = await trading_agent.process_query(query)
+            logger.info(f"🔍 Trading result: {query} -> {result}")
+        except Exception as e:
+            logger.error(f"❌ Trading query failed for {query}: {e}")
         await asyncio.sleep(10)
-    
-    logger.info("✅ Quick demo complete!")
+
+    # Phase 4: Risk Assessment
+    logger.info("⚠️ Phase 4: Risk Assessment")
+    try:
+        result = await risk_agent.process_query("risk_query")
+        logger.info(f"🔍 Risk assessment result: {result}")
+    except Exception as e:
+        logger.error(f"❌ Risk query failed: {e}")
+    await asyncio.sleep(3)
+
+    # Continuous operation
+    logger.info("\n🔄 Continuous operation demonstration for 30 seconds...")
+    for i in range(6):  # Reduced from 12 to 6 for faster demo
+        await asyncio.sleep(5)
+        if i % 2 == 0:
+            symbol = ["BTCUSDT", "AAPL", "ETHUSDT"][i % 3]
+            try:
+                result = await trading_agent.process_query(f"trade {symbol}")
+                logger.info(f"⚡ Auto-trade result for {symbol}: {result.get('signal', 'UNKNOWN')}")
+            except Exception as e:
+                logger.error(f"❌ Auto-trade failed for {symbol}: {e}")
+
+    logger.info("\n✅ LIVE DFAM DEMONSTRATION COMPLETE\nSystem continues running...")
 
 async def periodic_query_broadcast(agent, queries, interval_s=30):
-    """
-    Periodically broadcast queries from the given list to the agent every interval_s seconds.
-    Cycles over queries indefinitely.
-    """
+    """Broadcast queries periodically with error handling."""
     while True:
-        for query in queries:
-            logger.info(f"Broadcasting periodic query: {query}")
-            await agent.broadcast_query(query)
+        try:
+            for query in queries:
+                await agent.broadcast_query(query)
+                logger.info(f"📡 Periodic query: {query}")
+                await asyncio.sleep(2)  # Small delay between queries
             await asyncio.sleep(interval_s)
-
+        except Exception as e:
+            logger.error(f"❌ Periodic query broadcast error: {e}")
+            await asyncio.sleep(interval_s)
 
 if __name__ == "__main__":
     import sys
-    import time
     
     logger.info("🌟 DFAM - Decentralized Financial Agent Mesh")
-    logger.info("🔥 Live Data Integration Demo")
     logger.info("=" * 50)
     
-    # Check for quick demo flag
-    if "--quick" in sys.argv:
-        try:
-            asyncio.run(quick_demo())
-        except KeyboardInterrupt:
-            logger.info("Demo interrupted by user")
-    else:
-        try:
-            asyncio.run(start_live_agents())
-        except KeyboardInterrupt:
-            logger.info("System shutdown by user")
-        except Exception as e:
-            logger.error(f"System error: {e}")
-            
-    logger.info("🔚 DFAM Live Demo Ended")
+    try:
+        asyncio.run(start_live_agents())
+    except KeyboardInterrupt:
+        logger.info("🛑 DFAM Live System shutdown by user")
+    except Exception as e:
+        logger.error(f"💥 System error: {e}")
+        import traceback
+        logger.error(traceback.format_exc())
