@@ -49,8 +49,10 @@ class TradingAgent(AutonomousBaseAgent):
         await super().start()
         # Start consuming live price feeds via gossip
         await self.start_price_streaming()
+        self.is_loading_complete = True
+        self._ready = True
 
-        # Wrap the base _on_vote to capture votes locally for quick tally
+        # Wrap the base _on_vote to capture votes locally
         base_on_vote = self._on_vote
 
         async def on_vote_plus(message: Dict[str, Any]):
@@ -65,7 +67,7 @@ class TradingAgent(AutonomousBaseAgent):
                     lst.append(
                         {
                             "agent_id": message.get("sender", "peer"),
-                            "reputation": 1.0,  # plug-in for future reputation weights
+                            "reputation": 1.0,
                             "decision": decision,
                         }
                     )
@@ -76,6 +78,32 @@ class TradingAgent(AutonomousBaseAgent):
 
         # Periodic portfolio reports
         asyncio.create_task(self._portfolio_report_loop())
+
+    def is_ready(self) -> bool:
+        """Return readiness synchronously (not coroutine)."""
+        return getattr(self, "_ready", False)
+
+    async def start_price_streaming(self):
+        """Subscribe to live price_update facts via gossip."""
+        base_on_fact = self._on_fact
+
+        async def on_fact_plus(message: Dict[str, Any]):
+            await base_on_fact(message)
+            result = message.get("result", {})
+            query = message.get("query", "")
+
+            # Be flexible: accept "price_update" OR "market_price_update"
+            if ("price_update" in query or "market_price_update" in query) and isinstance(result, dict):
+                symbol = result.get("symbol")
+                price = result.get("price")
+                if symbol and (price is not None):
+                    # Store in local cache
+                    self.last_prices[symbol] = float(price)
+                    await self._feed_price_to_policy(symbol, float(price))
+
+        self._on_fact = on_fact_plus
+        self.price_feed_active = True
+        logger.info(f"{self.agent_id}: Started live price streaming integration")
 
     async def start_price_streaming(self):
         """Subscribe to live price_update facts via gossip."""

@@ -97,78 +97,134 @@ class MarketDataAgent(AutonomousBaseAgent):
             logger.error(f"{self.agent_id}: Failed to process {fname}: {e}")
             return 0
 
-    async def start_dataset_feeds(self, sleep_time=0):  # REDUCED sleep time for faster demo
-        """Replay local datasets for both crypto and stock symbols."""
+    # async def start_dataset_feeds(self, sleep_time=0):  # REDUCED sleep time for faster demo
+    #     """Replay local datasets for both crypto and stock symbols."""
+    #     logger.info(f"{self.agent_id}: Starting dataset feeds...")
+        
+    #     self.total_files_processed = 0
+    #     total_rows_processed = 0
+        
+    #     try:
+    #         # 1️⃣ Crypto datasets
+    #         crypto_path = self.dataset_sources.get("crypto", "data")
+    #         logger.info(f"{self.agent_id}: Looking for crypto data in: {crypto_path}")
+            
+    #         if not os.path.exists(crypto_path):
+    #             logger.warning(f"{self.agent_id}: Crypto data directory does not exist: {crypto_path}")
+    #         else:
+    #             for symbol in ["BTCUSDT", "ETHUSDT", "BNBUSDT"]:
+    #                 symbol_dir = os.path.join(crypto_path, symbol)
+    #                 if not os.path.exists(symbol_dir):
+    #                     logger.warning(f"{self.agent_id}: Crypto symbol directory not found: {symbol_dir}")
+    #                     continue
+                        
+    #                 logger.info(f"{self.agent_id}: Processing crypto symbol {symbol} from {symbol_dir}")
+    #                 intervals = [d for d in os.listdir(symbol_dir) if os.path.isdir(os.path.join(symbol_dir, d))]
+                    
+    #                 if not intervals:
+    #                     logger.warning(f"{self.agent_id}: No interval directories found for {symbol}")
+    #                     continue
+                    
+    #                 for interval in intervals:
+    #                     interval_path = os.path.join(symbol_dir, interval)
+    #                     files = sorted(glob.glob(os.path.join(interval_path, "AggregatedMarketCapTop25_Sample.csv")))
+    #                     logger.info(f"{self.agent_id}: Found {len(files)} CSV files for {symbol}/{interval}")
+                        
+    #                     for fname in files:
+    #                         rows = await self._replay_csv(fname, symbol, sleep_time)
+    #                         total_rows_processed += rows
+    #                         self.total_files_processed += 1
+                            
+    #                         # Progress reporting
+    #                         if self.total_files_processed % 5 == 0:
+    #                             logger.info(f"{self.agent_id}: Progress - {self.total_files_processed} files, {total_rows_processed} rows processed")
+    async def start_dataset_feeds(self, sleep_time=0):
+        """Replay single wide-format CSV where each column = symbol."""
         logger.info(f"{self.agent_id}: Starting dataset feeds...")
-        
-        self.total_files_processed = 0
-        total_rows_processed = 0
-        
+    
+        csv_path = self.dataset_sources.get("crypto", "data/AggregatedMarketCapTop25_Sample.csv")
+        if os.path.isdir(csv_path):
+            # allow user to pass folder or single-file; prefer explicit file
+            csv_path = os.path.join(csv_path, "AggregatedMarketCapTop25_Sample.csv")
+    
+        if not os.path.exists(csv_path):
+            logger.error(f"{self.agent_id}: ❌ Market dataset not found: {csv_path}")
+            self.is_loading_complete = True
+            return
+    
+        import pandas as pd
         try:
-            # 1️⃣ Crypto datasets
-            crypto_path = self.dataset_sources.get("crypto", "data")
-            logger.info(f"{self.agent_id}: Looking for crypto data in: {crypto_path}")
-            
-            if not os.path.exists(crypto_path):
-                logger.warning(f"{self.agent_id}: Crypto data directory does not exist: {crypto_path}")
-            else:
-                for symbol in ["BTCUSDT", "ETHUSDT", "BNBUSDT"]:
-                    symbol_dir = os.path.join(crypto_path, symbol)
-                    if not os.path.exists(symbol_dir):
-                        logger.warning(f"{self.agent_id}: Crypto symbol directory not found: {symbol_dir}")
+            df = pd.read_csv(csv_path)
+            # infer symbols (columns except typical date column)
+            symbols = [c for c in df.columns if c.lower() not in ("date", "timestamp")]
+            self.tracked_symbols = symbols  # replace tracked list with CSV symbols
+            logger.info(f"{self.agent_id}: Found {len(symbols)} symbols in CSV: {symbols}")
+    
+            # quick seed: put first row into the live cache so consumers can query immediately
+            if len(df) > 0:
+                first = df.iloc[0]
+                for sym in symbols:
+                    try:
+                        price = float(first[sym])
+                        volume = float(first.get(f"{sym}_volume", 0) or 0) if sym in first.index else 0.0
+                        # call same handler used for live ticks
+                        await self._on_live_tick(sym, price, volume)
+                    except Exception:
                         continue
-                        
-                    logger.info(f"{self.agent_id}: Processing crypto symbol {symbol} from {symbol_dir}")
-                    intervals = [d for d in os.listdir(symbol_dir) if os.path.isdir(os.path.join(symbol_dir, d))]
-                    
-                    if not intervals:
-                        logger.warning(f"{self.agent_id}: No interval directories found for {symbol}")
+    
+            # stream rows (non-blocking if start() calls create_task for this function)
+            rows_processed = 0
+            for idx, row in df.iterrows():
+                for sym in symbols:
+                    try:
+                        price = float(row[sym])
+                        volume = 1_000_000.0  # synthetic/fallback volume if not provided
+                        await self._on_live_tick(sym, price, volume)
+                    except Exception:
                         continue
-                    
-                    for interval in intervals:
-                        interval_path = os.path.join(symbol_dir, interval)
-                        files = sorted(glob.glob(os.path.join(interval_path, "*.csv")))
-                        logger.info(f"{self.agent_id}: Found {len(files)} CSV files for {symbol}/{interval}")
-                        
-                        for fname in files:
-                            rows = await self._replay_csv(fname, symbol, sleep_time)
-                            total_rows_processed += rows
-                            self.total_files_processed += 1
-                            
-                            # Progress reporting
-                            if self.total_files_processed % 5 == 0:
-                                logger.info(f"{self.agent_id}: Progress - {self.total_files_processed} files, {total_rows_processed} rows processed")
-
-            # 2️⃣ Stock datasets (qlib_us)
-            stock_path = self.dataset_sources.get("stocks", "data/qlib_us")
-            stock_features_dir = os.path.join(stock_path, "features")
-            logger.info(f"{self.agent_id}: Looking for stock data in: {stock_features_dir}")
+                rows_processed += 1
+                if sleep_time > 0:
+                    await asyncio.sleep(sleep_time)
+    
+            self.total_files_processed = 1
+            self.is_loading_complete = True
+            logger.info(f"{self.agent_id}: ✅ Loaded {rows_processed} rows for {len(symbols)} symbols")
+    
+        except Exception as e:
+            logger.error(f"{self.agent_id}: ❌ Failed to load dataset: {e}")
+            self.is_loading_complete = True
+ 
+        
+            # # 2️⃣ Stock datasets (qlib_us)
+            # stock_path = self.dataset_sources.get("stocks", "data/qlib_us")
+            # stock_features_dir = os.path.join(stock_path, "features")
+            # logger.info(f"{self.agent_id}: Looking for stock data in: {stock_features_dir}")
             
-            if not os.path.exists(stock_features_dir):
-                logger.warning(f"{self.agent_id}: Stock features directory does not exist: {stock_features_dir}")
-            else:
-                stock_symbols = [d for d in os.listdir(stock_features_dir) if os.path.isdir(os.path.join(stock_features_dir, d))]
-                logger.info(f"{self.agent_id}: Found {len(stock_symbols)} stock symbols in features directory")
+            # if not os.path.exists(stock_features_dir):
+            #     logger.warning(f"{self.agent_id}: Stock features directory does not exist: {stock_features_dir}")
+            # else:
+            #     stock_symbols = [d for d in os.listdir(stock_features_dir) if os.path.isdir(os.path.join(stock_features_dir, d))]
+            #     logger.info(f"{self.agent_id}: Found {len(stock_symbols)} stock symbols in features directory")
                 
-                for symbol in stock_symbols[:2]:  # Limit to first 10 symbols for demo
-                    sym_dir = os.path.join(stock_features_dir, symbol)
-                    files = sorted(glob.glob(os.path.join(sym_dir, "*.csv")))
+            #     for symbol in stock_symbols[:2]:  # Limit to first 10 symbols for demo
+            #         sym_dir = os.path.join(stock_features_dir, symbol)
+            #         files = sorted(glob.glob(os.path.join(sym_dir, "*.csv")))
                     
-                    if files:
-                        logger.info(f"{self.agent_id}: Found {len(files)} CSV files for stock {symbol}")
+            #         if files:
+            #             logger.info(f"{self.agent_id}: Found {len(files)} CSV files for stock {symbol}")
                         
-                        for fname in files[:2]:  # Limit to first 2 files per symbol for demo
-                            rows = await self._replay_csv(fname, symbol, sleep_time)
-                            total_rows_processed += rows
-                            self.total_files_processed += 1
+            #             for fname in files[:2]:  # Limit to first 2 files per symbol for demo
+            #                 rows = await self._replay_csv(fname, symbol, sleep_time)
+            #                 total_rows_processed += rows
+            #                 self.total_files_processed += 1
                             
-                            # Progress reporting
-                            if self.total_files_processed % 5 == 0:
-                                logger.info(f"{self.agent_id}: Progress - {self.total_files_processed} files, {total_rows_processed} rows processed")
+            #                 # Progress reporting
+            #                 if self.total_files_processed % 5 == 0:
+            #                     logger.info(f"{self.agent_id}: Progress - {self.total_files_processed} files, {total_rows_processed} rows processed")
             
             # Mark loading as complete
             self.is_loading_complete = True
-            logger.info(f"{self.agent_id}: ✅ Dataset feeds COMPLETED! Files: {self.total_files_processed}, Rows: {total_rows_processed}")
+            # logger.info(f"{self.agent_id}: ✅ Dataset feeds COMPLETED! Files: {self.total_files_processed}, Rows: {total_rows_processed}")
             logger.info(f"{self.agent_id}: Live prices cached for {len(self.live_prices)} symbols")
             
         except Exception as e:
@@ -320,12 +376,13 @@ class MarketDataAgent(AutonomousBaseAgent):
     async def process_query(self, query: str) -> Dict[str, Any]:
         """Price query via live cache or UnlimitedDataMesh fallback."""
         start = time.time()
-        match = re.search(r"\b[A-Z]{2,6}\b", query.upper())
+        # Accept letters and digits, 2-10 chars (covers tokens like BTCUSDT, AAPL, etc.)
+        match = re.search(r"\b[A-Z0-9]{2,10}\b", query.upper())
         if not match:
             return {"error": "no symbol found in query"}
-
+    
         symbol = match.group(0).upper()
-
+    
         # prefer live cache if fresh
         data = self.live_prices.get(symbol)
         if data and (time.time() - data.get("timestamp", 0) < 30):
@@ -337,7 +394,7 @@ class MarketDataAgent(AutonomousBaseAgent):
                 "latency": time.time() - start,
                 "source": "live_cache"
             }
-
+    
         # fallback to data mesh (may return None)
         try:
             price = await self.data_mesh.get_price(symbol)
@@ -354,7 +411,8 @@ class MarketDataAgent(AutonomousBaseAgent):
         except Exception as e:
             logger.error(f"{self.agent_id}: Failed to get price for {symbol}: {e}")
             return {"error": f"price unavailable for {symbol}"}
-
+ 
+ 
     async def start(self):
         await super().start()
         asyncio.create_task(self.start_dataset_feeds())

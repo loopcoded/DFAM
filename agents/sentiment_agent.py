@@ -62,66 +62,117 @@ class SentimentAgent(AutonomousBaseAgent):
         self.is_loading_complete = False
         self.total_sentiment_records = 0
 
-    def load_local_sentiments(self):
-        """Load and train from local CSV sentiment datasets with improved error handling."""
-        path = self.dataset_sources.get("local", "data/sentiments/unified/")
-        logger.info(f"{self.agent_id}: Loading sentiment data from: {path}")
+    # def load_local_sentiments(self):
+        # """Load and train from local CSV sentiment datasets with improved error handling."""
+        # path = self.dataset_sources.get("local", "data/sentiments/unified/")
+        # logger.info(f"{self.agent_id}: Loading sentiment data from: {path}")
         
-        if not os.path.exists(path):
-            logger.error(f"{self.agent_id}: ❌ Sentiment data directory does not exist: {path}")
-            return
+        # if not os.path.exists(path):
+        #     logger.error(f"{self.agent_id}: ❌ Sentiment data directory does not exist: {path}")
+        #     return
         
-        csv_files = glob.glob(os.path.join(path, "*.csv"))
-        logger.info(f"{self.agent_id}: Found {len(csv_files)} sentiment CSV files")
+        # csv_files = glob.glob(os.path.join(path, "synthetic_sentiment_dataset_875.csv"))
+        # logger.info(f"{self.agent_id}: Found {len(csv_files)} sentiment CSV files")
         
-        if not csv_files:
-            logger.warning(f"{self.agent_id}: No CSV files found in {path}")
-            return
+        # if not csv_files:
+        #     logger.warning(f"{self.agent_id}: No CSV files found in {path}")
+        #     return
         
-        total_rows = 0
+        # total_rows = 0
         
-        for fname in csv_files:
-            try:
-                logger.info(f"{self.agent_id}: Processing sentiment file: {Path(fname).name}")
-                df = pd.read_csv(fname)
+        # for fname in csv_files:
+        #     try:
+        #         logger.info(f"{self.agent_id}: Processing sentiment file: {Path(fname).name}")
+        #         df = pd.read_csv(fname)
                 
-                # Check required columns
-                required_cols = ["text", "sentiment_score"]
-                missing_cols = [col for col in required_cols if col not in df.columns]
+        #         # Check required columns
+        #         required_cols = ["text", "sentiment_score"]
+        #         missing_cols = [col for col in required_cols if col not in df.columns]
                 
-                if missing_cols:
-                    logger.warning(f"{self.agent_id}: Missing columns {missing_cols} in {Path(fname).name}. Found: {df.columns.tolist()}")
-                    continue
+        #         if missing_cols:
+        #             logger.warning(f"{self.agent_id}: Missing columns {missing_cols} in {Path(fname).name}. Found: {df.columns.tolist()}")
+        #             continue
                 
-                sents, labels = df["text"], df["sentiment_score"]
-                file_rows = 0
+        #         sents, labels = df["text"], df["sentiment_score"]
+        #         file_rows = 0
                 
-                # Process records for each tracked symbol
-                for sym in self.tracked_symbols:
-                    for s, l in zip(sents, labels):
-                        try:
-                            # Validate text and sentiment score
-                            if pd.isna(s) or pd.isna(l) or not isinstance(s, str) or s.strip() == "":
-                                continue
+        #         # Process records for each tracked symbol
+        #         for sym in self.tracked_symbols:
+        #             for s, l in zip(sents, labels):
+        #                 try:
+        #                     # Validate text and sentiment score
+        #                     if pd.isna(s) or pd.isna(l) or not isinstance(s, str) or s.strip() == "":
+        #                         continue
                                 
-                            emb = np.asarray(self.embed.encode(str(s), convert_to_numpy=True), dtype=np.float32)
-                            self._update(emb, float(l))
-                            file_rows += 1
-                            total_rows += 1
+        #                     emb = np.asarray(self.embed.encode(str(s), convert_to_numpy=True), dtype=np.float32)
+        #                     self._update(emb, float(l))
+        #                     file_rows += 1
+        #                     total_rows += 1
                             
-                        except Exception as e:
-                            logger.debug(f"{self.agent_id}: Error processing text '{str(s)[:50]}...': {e}")
-                            continue
+        #                 except Exception as e:
+        #                     logger.debug(f"{self.agent_id}: Error processing text '{str(s)[:50]}...': {e}")
+        #                     continue
                 
-                logger.info(f"{self.agent_id}: ✅ Processed {file_rows} rows from {Path(fname).name}")
+        #         logger.info(f"{self.agent_id}: ✅ Processed {file_rows} rows from {Path(fname).name}")
                 
-            except Exception as e:
-                logger.error(f"{self.agent_id}: ❌ Error loading {Path(fname).name}: {e}")
-                continue
-        
-        self.total_sentiment_records = total_rows
-        logger.info(f"{self.agent_id}: ✅ Sentiment loading completed! Total records: {total_rows} from {len(csv_files)} files")
+        #     except Exception as e:
+          #         logger.error(f"{self.agent_id}: ❌ Error loading {Path(fname).name}: {e}")
+        #         continue
 
+    def load_local_sentiments(self):
+        """Load and aggregate sentiment CSV into local cache (non-blocking summary)."""
+        path = self.dataset_sources.get("local", "data")
+        # support full path or folder
+        file_path = path if os.path.isfile(path) else os.path.join(path, "synthetic_sentiment_dataset_875.csv")
+    
+        logger.info(f"{self.agent_id}: Loading sentiment data from: {file_path}")
+        if not os.path.exists(file_path):
+            logger.error(f"{self.agent_id}: ❌ Sentiment dataset not found: {file_path}")
+            return
+    
+        import pandas as pd
+        try:
+            df = pd.read_csv(file_path)
+            required_cols = ["text", "sentiment_score"]
+            for col in required_cols:
+                if col not in df.columns:
+                    logger.error(f"{self.agent_id}: Missing required column: {col}")
+                    return
+    
+            # ensure matched_symbol exists
+            if "matched_symbol" not in df.columns:
+                df["matched_symbol"] = "MARKET"
+            else:
+                df["matched_symbol"] = df["matched_symbol"].fillna("MARKET")
+    
+            # aggregate per symbol to seed cache quickly
+            grouped = df.groupby("matched_symbol")["sentiment_score"].agg(["mean", "count"]).reset_index()
+            total = 0
+            for _, r in grouped.iterrows():
+                sym = str(r["matched_symbol"]).upper()
+                avg = float(r["mean"])
+                cnt = int(r["count"])
+                total += cnt
+                confidence = min(0.95, 0.5 + min(cnt / 1000.0, 0.45))
+                self._sentiment_cache[sym] = {
+                    "sentiment_score": float(np.clip(avg, -1.0, 1.0)),
+                    "confidence": confidence,
+                    "reasoning_chain": [f"loaded_from_csv {cnt} records"],
+                    "timestamp": time.time(),
+                    "texts_used": cnt
+                }
+    
+            self.total_sentiment_records = int(total)
+            logger.info(f"{self.agent_id}: ✅ Sentiment loading completed! Total records: {self.total_sentiment_records} from {len(grouped)} symbols")
+            # mark loading complete; actual async emission will be scheduled in start()
+            self.is_loading_complete = True
+    
+        except Exception as e:
+            logger.error(f"{self.agent_id}: ❌ Error reading sentiment CSV: {e}")
+            self.is_loading_complete = True
+  
+
+    
     def is_ready(self) -> bool:
         """Check if agent is ready for queries."""
         return self.is_loading_complete and self.total_sentiment_records > 0
@@ -132,6 +183,7 @@ class SentimentAgent(AutonomousBaseAgent):
         # Preload offline sentiment datasets
         try:
             self.load_local_sentiments()
+            asyncio.create_task(self._emit_initial_sentiments())
             self.is_loading_complete = True
         except Exception as e:
             logger.error(f"{self.agent_id}: Failed to load sentiment data: {e}")
@@ -370,3 +422,27 @@ class SentimentAgent(AutonomousBaseAgent):
             "latency": time.time() - start,
             "source": "ai_cache",
         }
+    
+    async def _emit_initial_sentiments(self):
+        """Emit semantic facts for the sentiment cache so peers can ingest."""
+        try:
+            for sym, data in list(self._sentiment_cache.items()):
+                result = {
+                    "symbol": sym,
+                    "sentiment_score": data["sentiment_score"],
+                    "timestamp": data["timestamp"],
+                }
+                msg = self._wrap_semantic(
+                    performative="INFORM",
+                    query=f"ai_sentiment_update {sym}",
+                    result=result,
+                    ttl=3,
+                    confidence=data.get("confidence", 0.6),
+                    reasoning=data.get("reasoning_chain", []),
+                    mtype="semantic_fact",
+                )
+                await self._emit_semantic(msg)
+                await asyncio.sleep(0.05)  # small spacing to avoid flood
+        except Exception as e:
+            logger.debug(f"{self.agent_id}: initial sentiment emission error: {e}")
+   

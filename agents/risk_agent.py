@@ -46,7 +46,13 @@ class RiskAgent(AutonomousBaseAgent):
     async def start(self):
         await super().start()
         await self.start_risk_monitoring()
+        self.is_loading_complete = True
+        self._ready = True
         logger.info(f"{self.agent_id}: Risk monitoring active (EWMA+VaR online)")
+        
+    async def is_ready(self):
+        return getattr(self, "_ready", False)
+    
 
     async def start_risk_monitoring(self):
         # Enhance fact handler to ingest live facts
